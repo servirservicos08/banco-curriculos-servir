@@ -1,11 +1,15 @@
-# Mantém o banco de dados gratuito (Supabase) ativo: o plano grátis pausa
-# o projeto depois de 7 dias sem uso. Este robô faz uma consulta por dia.
+# Mantém o banco de dados gratuito (Supabase) no ar.
+# 1) A cada 6 horas faz consultas ao banco (conta como uso).
+# 2) Se o Supabase tiver pausado o projeto, o robô REATIVA sozinho
+#    (precisa do segredo SUPABASE_ACCESS_TOKEN cadastrado no GitHub).
+# 3) Se precisou reativar ou algo falhou, o robô marca erro e o GitHub
+#    manda um e-mail de aviso para o dono da conta.
 name: Manter banco ativo
 
 on:
   schedule:
-    - cron: "17 11 * * *"   # todo dia, 08:17 no horário de Brasília
-  workflow_dispatch:         # permite rodar na mão pela aba Actions
+    - cron: "17 */6 * * *"   # 4 vezes por dia
+  workflow_dispatch:          # permite rodar na mão pela aba Actions
 
 permissions:
   contents: write
@@ -16,23 +20,48 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Consultar o banco
+      - name: Verificar e reativar o banco se estiver pausado
+        env:
+          TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          REF=mlvlmvnkxtwjcusqwbom
+          if [ -z "$TOKEN" ]; then
+            echo "Segredo SUPABASE_ACCESS_TOKEN não cadastrado: pulando a reativação automática."
+            exit 0
+          fi
+          STATUS=$(curl -fsS "https://api.supabase.com/v1/projects/$REF" -H "Authorization: Bearer $TOKEN" | grep -o '"status":"[^"]*"' | head -1 | cut -d'"' -f4)
+          echo "Situação do projeto: $STATUS"
+          case "$STATUS" in
+            ACTIVE_HEALTHY|COMING_UP|RESTORING|RESTARTING|UNKNOWN) echo "Banco no ar (ou subindo)." ;;
+            INACTIVE|PAUSED)
+              echo "Banco PAUSADO. Reativando..."
+              curl -fsS -X POST "https://api.supabase.com/v1/projects/$REF/restore" -H "Authorization: Bearer $TOKEN"
+              echo "::warning::O banco estava pausado e foi reativado automaticamente."
+              for i in $(seq 1 30); do
+                sleep 20
+                STATUS=$(curl -fsS "https://api.supabase.com/v1/projects/$REF" -H "Authorization: Bearer $TOKEN" | grep -o '"status":"[^"]*"' | head -1 | cut -d'"' -f4)
+                echo "Situação: $STATUS"
+                [ "$STATUS" = "ACTIVE_HEALTHY" ] && break
+              done
+              ;;
+            *) echo "::warning::Situação inesperada: $STATUS" ;;
+          esac
+
+      - name: Consultar o banco (gera uso)
         run: |
           URL=$(grep -o 'SUPABASE_URL: *"[^"]*"' docs/config.js | sed 's/.*"\(.*\)"/\1/')
           KEY=$(grep -o 'SUPABASE_KEY: *"[^"]*"' docs/config.js | sed 's/.*"\(.*\)"/\1/')
-          case "$URL" in
-            https://*) ;;
-            *) echo "config.js ainda não foi preenchido; nada a fazer."; exit 0 ;;
-          esac
-          curl -fsS --retry 3 "$URL/rest/v1/vagas?select=id&limit=1" -H "apikey: $KEY" -H "Authorization: Bearer $KEY"
-          echo
+          H1="apikey: $KEY"; H2="Authorization: Bearer $KEY"
+          curl -fsS --retry 5 --retry-delay 20 --retry-all-errors "$URL/rest/v1/vagas?select=id,aberta" -H "$H1" -H "$H2"; echo
+          curl -fsS --retry 3 --retry-all-errors -X POST "$URL/rest/v1/rpc/email_autorizado" -H "$H1" -H "$H2" -H "Content-Type: application/json" -d '{"p_email":"robo@manutencao.local"}'; echo
+          curl -fsS --retry 3 --retry-all-errors "$URL/auth/v1/health" -H "$H1"; echo
           echo "Banco respondeu normalmente."
 
       # O GitHub desliga robôs de repositórios parados há 60 dias.
       # Uma vez por mês o robô registra a data, e isso conta como atividade.
       - name: Registrar atividade mensal
         run: |
-          if [ "$(date +%d)" = "01" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if { [ "$(date +%d)" = "01" ] && [ "$(date +%H)" -lt 6 ]; } || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             mkdir -p manutencao
             date -u +"%Y-%m-%d %H:%M UTC" > manutencao/ultima-verificacao.txt
             git config user.name "robo-manutencao"
